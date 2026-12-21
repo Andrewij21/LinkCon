@@ -12,6 +12,7 @@ const FILE_TTL_MS = Number(process.env.FILE_TTL_MINUTES || 60) * 60 * 1000; // f
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 3);              // jumlah convert paralel di server
 const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_SECONDS || 180) * 1000;
 const YTDLP_BIN = process.env.YTDLP_BIN || 'yt-dlp';
+const LOG_TZ = process.env.LOG_TZ || 'Asia/Jakarta'; // container Docker default UTC, jadi zona waktu ditetapkan di sini
 
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
@@ -20,6 +21,15 @@ app.use(express.json({ limit: '10kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ---------- helper ----------
+// Log dengan hari + tanggal + jam, contoh: [Senin, 21 Desember 2026 pukul 14.05.03] DOWNLOAD ...
+const logTime = new Intl.DateTimeFormat('id-ID', {
+  timeZone: LOG_TZ, weekday: 'long', day: '2-digit', month: 'long', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+function log(event, detail) {
+  console.log(`[${logTime.format(new Date())}] ${event} ${detail}`);
+}
+
 const TIKTOK_HOST = /^(?:[a-z0-9-]+\.)*tiktok\.com$/i;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -110,14 +120,17 @@ app.post('/api/convert', async (req, res) => {
   const id = crypto.randomUUID();
   const outDir = path.join(TMP_DIR, id);
   fs.mkdirSync(outDir, { recursive: true });
+  log('CONVERT MULAI', `id=${id} url=${url}`);
 
   try {
     await withLimit(() => runYtDlp(url, outDir));
     const mp3 = findMp3(id);
     if (!mp3) throw new Error('MP3 tidak ditemukan setelah convert.');
     const { size } = fs.statSync(mp3.full);
+    log('CONVERT SELESAI', `id=${id} file="${mp3.name}" size=${size}`);
     res.json({ id, filename: mp3.name, size });
   } catch (err) {
+    log('CONVERT GAGAL', `id=${id} url=${url} error="${err.message}"`);
     fs.rm(outDir, { recursive: true, force: true }, () => {});
     res.status(500).json({ error: err.message });
   }
@@ -126,19 +139,34 @@ app.post('/api/convert', async (req, res) => {
 // Download satu MP3
 app.get('/api/download/:id', (req, res) => {
   const mp3 = findMp3(req.params.id);
-  if (!mp3) return res.status(404).json({ error: 'File tidak ada / sudah kedaluwarsa.' });
-  res.download(mp3.full, mp3.name);
+  if (!mp3) {
+    log('DOWNLOAD GAGAL', `id=${req.params.id} (file tidak ada / kedaluwarsa)`);
+    return res.status(404).json({ error: 'File tidak ada / sudah kedaluwarsa.' });
+  }
+  log('DOWNLOAD MULAI', `id=${req.params.id} file="${mp3.name}"`);
+  res.download(mp3.full, mp3.name, (err) => {
+    if (err) log('DOWNLOAD GAGAL', `id=${req.params.id} file="${mp3.name}" error="${err.message}"`);
+    else log('DOWNLOAD BERHASIL', `id=${req.params.id} file="${mp3.name}"`);
+  });
 });
 
 // Download beberapa MP3 sekaligus dalam ZIP: /api/zip?ids=id1,id2,...
 app.get('/api/zip', (req, res) => {
   const ids = String(req.query.ids || '').split(',').filter(Boolean).slice(0, 100);
   const files = ids.map(findMp3).filter(Boolean);
-  if (!files.length) return res.status(404).json({ error: 'Tidak ada file untuk di-zip.' });
+  if (!files.length) {
+    log('DOWNLOAD ZIP GAGAL', `diminta=${ids.length} (tidak ada file)`);
+    return res.status(404).json({ error: 'Tidak ada file untuk di-zip.' });
+  }
+  log('DOWNLOAD ZIP MULAI', `jumlah=${files.length}/${ids.length} file`);
+  res.on('finish', () => log('DOWNLOAD ZIP BERHASIL', `jumlah=${files.length} file`));
 
   res.attachment('tiktok-mp3.zip');
   const zip = archiver('zip', { store: true }); // MP3 sudah terkompresi, jadi tidak dikompres lagi
-  zip.on('error', () => res.destroy());
+  zip.on('error', (err) => {
+    log('DOWNLOAD ZIP GAGAL', `error="${err.message}"`);
+    res.destroy();
+  });
   zip.pipe(res);
 
   const used = new Set();
