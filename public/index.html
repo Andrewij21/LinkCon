@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TikTok → MP3</title>
+<style>
+  :root {
+    --bg: #0f0f12; --card: #18181d; --line: #2a2a31; --text: #ececf1; --muted: #8b8b96;
+    --accent: #fe2c55; --accent2: #25f4ee; --ok: #3ddc84; --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; justify-content: center; padding: 40px 16px;
+  }
+  main { width: 100%; max-width: 720px; }
+  h1 { margin: 0 0 4px; font-size: 28px; letter-spacing: -0.5px; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  textarea {
+    width: 100%; min-height: 150px; resize: vertical; background: #111114; color: var(--text);
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px; font: 14px/1.5 ui-monospace, Menlo, monospace;
+  }
+  textarea:focus { outline: 2px solid var(--accent2); outline-offset: -1px; }
+  .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  .hint { color: var(--muted); font-size: 13px; margin-right: auto; }
+  button, .btn {
+    border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 600; font-size: 14px; cursor: pointer;
+    background: var(--accent); color: #fff; text-decoration: none; display: inline-block;
+  }
+  button.secondary { background: #26262d; color: var(--text); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #list { list-style: none; padding: 0; margin: 20px 0 0; display: grid; gap: 8px; }
+  .item {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
+    display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center;
+  }
+  .url { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status { font-size: 13px; }
+  .status.wait { color: var(--muted); }
+  .status.busy { color: var(--accent2); }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .item .actions { grid-row: span 2; }
+  .spin {
+    display: inline-block; width: 12px; height: 12px; border: 2px solid var(--accent2); border-right-color: transparent;
+    border-radius: 50%; animation: s .7s linear infinite; vertical-align: -2px; margin-right: 6px;
+  }
+  @keyframes s { to { transform: rotate(360deg); } }
+  #bar { display: none; margin-top: 16px; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TikTok <span>→</span> MP3</h1>
+  <p class="sub">Paste satu atau banyak link TikTok (satu per baris, atau campur dengan teks). Audio dikonversi ke MP3.</p>
+
+  <div class="card">
+    <textarea id="input" placeholder="https://www.tiktok.com/@user/video/1234567890&#10;https://vt.tiktok.com/ZSxxxxxxx/"></textarea>
+    <div class="row">
+      <span class="hint" id="count">0 link terdeteksi</span>
+      <button class="secondary" id="clear">Bersihkan</button>
+      <button id="go" disabled>Convert ke MP3</button>
+    </div>
+  </div>
+
+  <div class="row" id="bar">
+    <span class="hint" id="summary"></span>
+    <button id="zip" disabled>Download semua (ZIP)</button>
+  </div>
+
+  <ul id="list"></ul>
+
+  <p class="note">File di server otomatis dihapus setelah 1 jam. Gunakan hanya untuk konten milikmu atau yang kamu punya izin untuk mengunduhnya.</p>
+</main>
+
+<script>
+const PARALLEL = 3; // jumlah request bersamaan dari browser
+const $ = (id) => document.getElementById(id);
+const input = $('input'), go = $('go'), list = $('list'), zipBtn = $('zip');
+let jobs = [];
+
+function extractLinks(text) {
+  const found = text.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+  const clean = found
+    .map((u) => u.replace(/[),.;]+$/, ''))
+    .filter((u) => { try { return /(^|\.)tiktok\.com$/i.test(new URL(u).hostname); } catch { return false; } });
+  return [...new Set(clean)];
+}
+
+input.addEventListener('input', () => {
+  const n = extractLinks(input.value).length;
+  $('count').textContent = `${n} link terdeteksi`;
+  go.disabled = n === 0;
+});
+$('clear').onclick = () => { input.value = ''; input.dispatchEvent(new Event('input')); };
+
+function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB'; }
+
+function render(job) {
+  const s = {
+    wait: '<span class="status wait">Menunggu…</span>',
+    busy: '<span class="status busy"><span class="spin"></span>Mengonversi…</span>',
+    ok: `<span class="status ok">Selesai · ${job.size ? fmtSize(job.size) : ''}</span>`,
+    err: `<span class="status err">Gagal: ${escapeHtml(job.error || '')}</span>`,
+  }[job.state];
+  const action = job.state === 'ok'
+    ? `<a class="btn" href="/api/download/${job.id}">Download</a>`
+    : job.state === 'err' ? `<button class="secondary" data-retry="${job.idx}">Coba lagi</button>` : '';
+  job.el.innerHTML = `
+    <div class="name">${escapeHtml(job.filename || 'Link #' + (job.idx + 1))}</div>
+    <div class="actions">${action}</div>
+    <div class="url">${escapeHtml(job.url)}</div>
+    <div>${s}</div>`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function updateSummary() {
+  const done = jobs.filter((j) => j.state === 'ok').length;
+  const fail = jobs.filter((j) => j.state === 'err').length;
+  const busy = jobs.length - done - fail;
+  $('summary').textContent = `${done} selesai · ${fail} gagal · ${busy} diproses`;
+  zipBtn.disabled = done === 0;
+}
+
+async function convert(job) {
+  job.state = 'busy'; render(job); updateSummary();
+  try {
+    const r = await fetch('/api/convert', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: job.url }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+    Object.assign(job, data, { state: 'ok' });
+  } catch (e) {
+    job.state = 'err'; job.error = e.message;
+  }
+  render(job); updateSummary();
+}
+
+async function runQueue(queue) {
+  const workers = Array.from({ length: Math.min(PARALLEL, queue.length) }, async () => {
+    while (queue.length) await convert(queue.shift());
+  });
+  await Promise.all(workers);
+}
+
+go.onclick = async () => {
+  const urls = extractLinks(input.value);
+  if (!urls.length) return;
+  go.disabled = true;
+  list.innerHTML = '';
+  $('bar').style.display = 'flex';
+  jobs = urls.map((url, idx) => {
+    const el = document.createElement('li');
+    el.className = 'item';
+    list.appendChild(el);
+    const job = { url, idx, el, state: 'wait' };
+    render(job);
+    return job;
+  });
+  updateSummary();
+  await runQueue([...jobs]);
+  go.disabled = false;
+};
+
+list.addEventListener('click', (e) => {
+  const idx = e.target.dataset.retry;
+  if (idx !== undefined) convert(jobs[Number(idx)]);
+});
+
+zipBtn.onclick = () => {
+  const ids = jobs.filter((j) => j.state === 'ok').map((j) => j.id);
+  if (ids.length) location.href = '/api/zip?ids=' + ids.join(',');
+};
+</script>
+</body>
+</html>

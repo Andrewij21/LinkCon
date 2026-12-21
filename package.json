@@ -1,0 +1,16 @@
+{
+  "name": "tiktok-mp3",
+  "version": "1.0.0",
+  "description": "Paste banyak link TikTok, convert ke MP3, download satu per satu atau sekaligus (ZIP)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "express": "^4.21.2"
+  }
+}
