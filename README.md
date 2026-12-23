@@ -1,6 +1,6 @@
-# TikTok → MP3
+# TikTok / M4A → MP3
 
-Web untuk paste banyak link TikTok, convert ke MP3, lalu download satu per satu atau sekaligus (ZIP).
+Web untuk convert link TikTok atau file M4A ke MP3 (bisa banyak sekaligus), lalu download satu per satu atau sekaligus (ZIP).
 
 ## Cara kerja
 - Browser tidak bisa mengambil video TikTok langsung (diblokir CORS), jadi konversi dilakukan di server.
@@ -35,5 +35,6 @@ TikTok sering mengubah situsnya. Solusinya: **Redeploy** di Dokploy (image di-bu
 
 ## API
 - `POST /api/convert` body `{"url": "..."}` → `{id, filename, size}`
+- `POST /api/convert-file` body = isi file M4A (maks. 100MB), header `X-Filename` = nama file (URL-encoded) → `{id, filename, size}`
 - `GET /api/download/:id` → file MP3
 - `GET /api/zip?ids=id1,id2` → ZIP berisi beberapa MP3

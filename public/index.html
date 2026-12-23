@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>TikTok → MP3</title>
+<title>TikTok / M4A → MP3</title>
 <style>
   :root {
     --bg: #0f0f12; --card: #18181d; --line: #2a2a31; --text: #ececf1; --muted: #8b8b96;
@@ -51,17 +51,32 @@
     border-radius: 50%; animation: s .7s linear infinite; vertical-align: -2px; margin-right: 6px;
   }
   @keyframes s { to { transform: rotate(360deg); } }
+  .modes { display: flex; gap: 8px; margin: 0 0 14px; padding: 0; border: 0; }
+  .modes label {
+    flex: 1; text-align: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px;
+    color: var(--muted); font-weight: 600; cursor: pointer;
+  }
+  .modes input { position: absolute; opacity: 0; }
+  .modes label:has(:checked) { color: var(--text); border-color: var(--accent); background: #26262d; }
+  .modes label:has(:focus-visible) { outline: 2px solid var(--accent2); }
+  #files { width: 100%; padding: 40px 14px; border: 1px dashed var(--line); border-radius: 10px; background: #111114; color: var(--muted); }
+  [hidden] { display: none !important; }
   #bar { display: none; margin-top: 16px; }
   .note { color: var(--muted); font-size: 12px; margin-top: 28px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>TikTok <span>→</span> MP3</h1>
-  <p class="sub">Paste satu atau banyak link TikTok (satu per baris, atau campur dengan teks). Audio dikonversi ke MP3.</p>
+  <h1>TikTok / M4A <span>→</span> MP3</h1>
+  <p class="sub">Pilih sumbernya: link TikTok atau file M4A. Audio dikonversi ke MP3.</p>
 
   <div class="card">
-    <textarea id="input" placeholder="https://www.tiktok.com/@user/video/1234567890&#10;https://vt.tiktok.com/ZSxxxxxxx/"></textarea>
+    <fieldset class="modes" aria-label="Sumber audio">
+      <label><input type="radio" name="mode" value="link" checked /> Link TikTok</label>
+      <label><input type="radio" name="mode" value="file" /> File M4A</label>
+    </fieldset>
+    <input type="file" id="files" accept=".m4a" multiple hidden aria-label="Pilih file M4A" />
+    <textarea id="input" aria-label="Link TikTok, satu per baris" placeholder="https://www.tiktok.com/@user/video/1234567890&#10;https://vt.tiktok.com/ZSxxxxxxx/"></textarea>
     <div class="row">
       <span class="hint" id="count">0 link terdeteksi</span>
       <button class="secondary" id="clear">Bersihkan</button>
@@ -82,8 +97,9 @@
 <script>
 const PARALLEL = 3; // jumlah request bersamaan dari browser
 const $ = (id) => document.getElementById(id);
-const input = $('input'), go = $('go'), list = $('list'), zipBtn = $('zip');
-let jobs = [];
+const MAX_UPLOAD = 100 * 1024 * 1024; // sama dengan batas di server
+const input = $('input'), files = $('files'), go = $('go'), list = $('list'), zipBtn = $('zip');
+let jobs = [], running = false;
 
 function extractLinks(text) {
   const found = text.match(/https?:\/\/[^\s"'<>]+/gi) || [];
@@ -93,12 +109,21 @@ function extractLinks(text) {
   return [...new Set(clean)];
 }
 
-input.addEventListener('input', () => {
-  const n = extractLinks(input.value).length;
-  $('count').textContent = `${n} link terdeteksi`;
-  go.disabled = n === 0;
-});
-$('clear').onclick = () => { input.value = ''; input.dispatchEvent(new Event('input')); };
+const isFileMode = () => document.querySelector('[name=mode]:checked').value === 'file';
+
+function refresh() {
+  const fileMode = isFileMode();
+  input.hidden = fileMode;
+  files.hidden = !fileMode;
+  const n = fileMode ? files.files.length : extractLinks(input.value).length;
+  $('count').textContent = fileMode ? `${n} file dipilih (maks. 100 MB per file)` : `${n} link terdeteksi`;
+  go.disabled = running || n === 0;
+}
+input.addEventListener('input', refresh);
+files.addEventListener('change', refresh);
+document.querySelectorAll('[name=mode]').forEach((r) => r.addEventListener('change', refresh));
+$('clear').onclick = () => { (isFileMode() ? files : input).value = ''; refresh(); };
+refresh(); // browser bisa mengingat pilihan lama setelah reload
 
 function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB'; }
 
@@ -113,9 +138,9 @@ function render(job) {
     ? `<a class="btn" href="/api/download/${job.id}">Download</a>`
     : job.state === 'err' ? `<button class="secondary" data-retry="${job.idx}">Coba lagi</button>` : '';
   job.el.innerHTML = `
-    <div class="name">${escapeHtml(job.filename || 'Link #' + (job.idx + 1))}</div>
+    <div class="name">${escapeHtml(job.filename || (job.file ? 'File #' : 'Link #') + (job.idx + 1))}</div>
     <div class="actions">${action}</div>
-    <div class="url">${escapeHtml(job.url)}</div>
+    <div class="url">${escapeHtml(job.file ? job.file.name : job.url)}</div>
     <div>${s}</div>`;
 }
 
@@ -134,9 +159,17 @@ function updateSummary() {
 async function convert(job) {
   job.state = 'busy'; render(job); updateSummary();
   try {
-    const r = await fetch('/api/convert', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: job.url }),
-    });
+    if (job.file && !/\.m4a$/i.test(job.file.name)) throw new Error('Bukan file .m4a');
+    if (job.file && job.file.size > MAX_UPLOAD) throw new Error('File terlalu besar (>100MB).');
+    const r = job.file
+      ? await fetch('/api/convert-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(job.file.name) },
+        body: job.file,
+      })
+      : await fetch('/api/convert', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: job.url }),
+      });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
     Object.assign(job, data, { state: 'ok' });
@@ -154,22 +187,24 @@ async function runQueue(queue) {
 }
 
 go.onclick = async () => {
-  const urls = extractLinks(input.value);
-  if (!urls.length) return;
-  go.disabled = true;
+  const sources = isFileMode()
+    ? [...files.files].map((file) => ({ file }))
+    : extractLinks(input.value).map((url) => ({ url }));
+  if (!sources.length) return;
+  running = true; refresh();
   list.innerHTML = '';
   $('bar').style.display = 'flex';
-  jobs = urls.map((url, idx) => {
+  jobs = sources.map((source, idx) => {
     const el = document.createElement('li');
     el.className = 'item';
     list.appendChild(el);
-    const job = { url, idx, el, state: 'wait' };
+    const job = { ...source, idx, el, state: 'wait' };
     render(job);
     return job;
   });
   updateSummary();
   await runQueue([...jobs]);
-  go.disabled = false;
+  running = false; refresh();
 };
 
 list.addEventListener('click', (e) => {

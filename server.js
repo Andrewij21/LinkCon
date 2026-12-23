@@ -3,6 +3,8 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const archiver = require('archiver');
 
@@ -12,6 +14,8 @@ const FILE_TTL_MS = Number(process.env.FILE_TTL_MINUTES || 60) * 60 * 1000; // f
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 3);              // jumlah convert paralel di server
 const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_SECONDS || 180) * 1000;
 const YTDLP_BIN = process.env.YTDLP_BIN || 'yt-dlp';
+const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg';
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // sama dengan batas TikTok (100MB)
 const LOG_TZ = process.env.LOG_TZ || 'Asia/Jakarta'; // container Docker default UTC, jadi zona waktu ditetapkan di sini
 
 fs.mkdirSync(TMP_DIR, { recursive: true });
@@ -68,34 +72,55 @@ function withLimit(task) {
 }
 
 function runYtDlp(url, outDir) {
+  return run('yt-dlp', YTDLP_BIN, [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--windows-filenames',
+    '--max-filesize', '100M',
+    '-x', '--audio-format', 'mp3', '--audio-quality', '0',
+    '-o', path.join(outDir, '%(title,id).80B.%(ext)s'),
+    url,
+  ], friendlyError);
+}
+
+function runFfmpeg(input, output) {
+  return run('ffmpeg', FFMPEG_BIN, [
+    '-nostdin', '-hide_banner', '-loglevel', 'error',
+    // file dari user tidak dipercaya: paksa format M4A/MP4 dan hanya boleh membaca file lokal
+    '-protocol_whitelist', 'file', '-f', 'mov', '-i', input,
+    '-map', '0:a:0', '-c:a', 'libmp3lame', '-q:a', '0',
+    output,
+  ], () => 'File rusak atau bukan M4A yang valid.');
+}
+
+function run(name, bin, args, toMessage) {
   return new Promise((resolve, reject) => {
-    const args = [
-      '--no-playlist',
-      '--no-warnings',
-      '--no-progress',
-      '--windows-filenames',
-      '--max-filesize', '100M',
-      '-x', '--audio-format', 'mp3', '--audio-quality', '0',
-      '-o', path.join(outDir, '%(title,id).80B.%(ext)s'),
-      url,
-    ];
-    // spawn tanpa shell -> URL tidak bisa dipakai untuk command injection
-    const proc = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    // spawn tanpa shell -> input user tidak bisa dipakai untuk command injection
+    const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-4000); });
 
     const timer = setTimeout(() => proc.kill('SIGKILL'), JOB_TIMEOUT_MS);
     proc.on('error', (err) => {
       clearTimeout(timer);
-      reject(new Error(err.code === 'ENOENT' ? 'yt-dlp tidak terpasang di server.' : err.message));
+      reject(new Error(err.code === 'ENOENT' ? `${name} tidak terpasang di server.` : err.message));
     });
     proc.on('close', (code, signal) => {
       clearTimeout(timer);
       if (signal === 'SIGKILL') return reject(new Error('Proses terlalu lama (timeout).'));
-      if (code !== 0) return reject(new Error(friendlyError(stderr)));
+      if (code !== 0) return reject(new Error(toMessage(stderr)));
       resolve();
     });
   });
+}
+
+// Nama file dari browser -> nama aman untuk disimpan (tanpa path, karakter terlarang, atau titik di depan)
+function safeBaseName(header) {
+  let name = '';
+  try { name = decodeURIComponent(header || ''); } catch { /* pakai nama default */ }
+  name = name.replace(/\.m4a$/i, '').replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').replace(/^[.\s]+/, '');
+  return [...name].slice(0, 60).join('').trim() || 'audio';
 }
 
 function friendlyError(stderr) {
@@ -133,6 +158,40 @@ app.post('/api/convert', async (req, res) => {
     log('CONVERT GAGAL', `id=${id} url=${url} error="${err.message}"`);
     fs.rm(outDir, { recursive: true, force: true }, () => {});
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Convert satu file M4A. Isi file dikirim langsung sebagai body, namanya di header X-Filename.
+app.post('/api/convert-file', async (req, res) => {
+  const tooBig = () => Object.assign(new Error('File terlalu besar (>100MB).'), { status: 413 });
+  const id = crypto.randomUUID();
+  const outDir = path.join(TMP_DIR, id);
+  const name = safeBaseName(req.get('X-Filename'));
+  const input = path.join(outDir, 'input.m4a');
+  log('CONVERT MULAI', `id=${id} upload="${name}.m4a"`);
+
+  try {
+    if (Number(req.get('Content-Length')) > MAX_UPLOAD_BYTES) throw tooBig();
+    fs.mkdirSync(outDir, { recursive: true });
+    let received = 0;
+    const limit = new Transform({
+      transform(chunk, _enc, cb) {
+        received += chunk.length;
+        received > MAX_UPLOAD_BYTES ? cb(tooBig()) : cb(null, chunk);
+      },
+    });
+    await pipeline(req, limit, fs.createWriteStream(input));
+
+    const output = path.join(outDir, `${name}.mp3`);
+    await withLimit(() => runFfmpeg(input, output));
+    fs.rmSync(input, { force: true });
+    const { size } = fs.statSync(output);
+    log('CONVERT SELESAI', `id=${id} file="${name}.mp3" size=${size}`);
+    res.json({ id, filename: `${name}.mp3`, size });
+  } catch (err) {
+    log('CONVERT GAGAL', `id=${id} upload="${name}.m4a" error="${err.message}"`);
+    fs.rm(outDir, { recursive: true, force: true }, () => {});
+    if (!res.destroyed) res.status(err.status || 500).json({ error: err.message });
   }
 });
 
